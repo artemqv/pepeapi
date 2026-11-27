@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"my-api/internal/database"
+
+	"github.com/jackc/pgx/v5"
 )
 
 var (
@@ -30,7 +33,14 @@ type messageCreator interface {
 		int,
 	) (bool, error)
 }
-
+type GroupChatCreator interface {
+	CreateGroupChat(
+		context.Context,
+		int,
+		string,
+		[]string,
+	) (database.Chat, error)
+}
 type messageGetter interface {
 	GetMessagesByChatID(
 		context.Context,
@@ -45,6 +55,54 @@ type messageGetter interface {
 
 type createMessageRequest struct {
 	Text string `json:"text"`
+}
+type createGroupChatRequest struct {
+	Title     string   `json:"title"`
+	Usernames []string `json:"member_usernames"`
+}
+
+func CreateGroupChatHandler(repo GroupChatCreator, logger *slog.Logger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ownerID, ok := r.Context().Value(sessionUserIDKey).(int)
+		if !ok || ownerID <= 0 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req createGroupChatRequest
+		r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+		decoder := json.NewDecoder(r.Body)
+		if err := decoder.Decode(&req); err != nil {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			http.Error(w, "expected one JSON object", http.StatusBadRequest)
+			return
+		}
+		req.Title = strings.TrimSpace(req.Title)
+		if req.Title == "" {
+			http.Error(w, "chat title is required", http.StatusBadRequest)
+			return
+		}
+		chat, err := repo.CreateGroupChat(r.Context(), ownerID, req.Title, req.Usernames)
+		if err != nil {
+			switch {
+			case errors.Is(err, database.ErrEmptyChatTitle):
+				http.Error(w, "chat title is required", http.StatusBadRequest)
+			case errors.Is(err, pgx.ErrNoRows):
+				http.Error(w, "participant not found", http.StatusNotFound)
+			default:
+				logger.Error("create group chat failed", "error", err)
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		if err := json.NewEncoder(w).Encode(chat); err != nil {
+			logger.Error("encode group chat failed", "error", err)
+		}
+	}
 }
 
 func getMessagesHandler(repo messageGetter, logger *slog.Logger) http.HandlerFunc {

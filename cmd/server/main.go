@@ -58,6 +58,7 @@ type chatMemberAdder interface {
 		context.Context,
 		int,
 		int,
+		int,
 	) error
 }
 type chatGetter interface {
@@ -72,7 +73,7 @@ type registerRequest struct {
 	Password    string  `json:"password"`
 }
 type addChatMemberRequest struct {
-	UserID int `json:"user_id"`
+	ToAddUserID int `json:"user_id"`
 }
 type sessionContextKey int
 
@@ -152,6 +153,12 @@ func addChatMemberHandler(repo chatMemberAdder, logger *slog.Logger) http.Handle
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req addChatMemberRequest
 		chatID, err := strconv.Atoi(r.PathValue("chatID"))
+		actorID, ok := r.Context().Value(sessionUserIDKey).(int)
+		if !ok || actorID <= 0 {
+			logger.Error("Context reading error", "error", ok)
+			http.Error(w, "failed due reading context", http.StatusUnauthorized)
+			return
+		}
 		if err != nil || chatID <= 0 {
 			logger.Warn("invalid chatID", "error", err)
 			http.Error(w, "invalid chatID", http.StatusBadRequest)
@@ -164,14 +171,15 @@ func addChatMemberHandler(repo chatMemberAdder, logger *slog.Logger) http.Handle
 			return
 
 		}
-		if req.UserID <= 0 {
+		if req.ToAddUserID <= 0 {
 			http.Error(w, "invalid user id", http.StatusBadRequest)
 			return
 		}
 		err = repo.AddChatMember(
 			r.Context(),
 			chatID,
-			req.UserID,
+			req.ToAddUserID,
+			actorID,
 		)
 		if errors.Is(err, database.ErrChatMembersNotEditable) {
 			http.Error(w, "chat members cannot be edited", http.StatusForbidden)
@@ -453,10 +461,15 @@ func main() {
 		requireSession(repo, logger, openDirectChatHandler(repo, logger)),
 	)
 
+	mux.Handle(
+		"POST /chats/group",
+		requireSession(repo, logger, CreateGroupChatHandler(repo, logger)),
+	)
+
 	// Добавление пользователя в чат
-	mux.HandleFunc(
+	mux.Handle(
 		"POST /chats/{chatID}/members",
-		addChatMemberHandler(repo, logger),
+		requireSession(repo, logger, addChatMemberHandler(repo, logger)),
 	)
 
 	// Отправка сообщения
@@ -469,6 +482,11 @@ func main() {
 	mux.Handle(
 		"GET /chats/{chatID}/messages",
 		requireSession(repo, logger, getMessagesHandler(repo, logger)),
+	)
+
+	mux.Handle(
+		"POST /chats/{chatID}/read",
+		requireSession(repo, logger, markChatReadHandler(repo, logger)),
 	)
 
 	mux.Handle(

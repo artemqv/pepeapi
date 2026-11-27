@@ -65,6 +65,7 @@ input::placeholder, textarea::placeholder { color: #8b979d; }
 .avatar[data-color="2"] { background: #dce9f5; color: #527a9c; }
 .avatar[data-color="3"] { background: #f6e3d6; color: #a07151; }
 .avatar[data-color="4"] { background: #f0dfe6; color: #9e647e; }
+.unread-count { display: grid; place-items: center; min-width: 24px; height: 24px; padding: 0 7px; border-radius: 12px; background: #2e7555; color: white; font-size: 12px; font-weight: 800; }
 .chat-copy { flex: 1; min-width: 0; display: grid; gap: 4px; }
 .chat-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 800; }
 .chat-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 13px; font-weight: 500; }
@@ -202,6 +203,7 @@ label { display: grid; gap: 8px; font-size: 14px; font-weight: 700; color: #5365
     <form class="composer" id="composer" hidden>
       <div class="compose-row"><label class="sr" for="message">Сообщение</label><textarea class="field" id="message" placeholder="Написать сообщение…" rows="1" required></textarea><button class="btn" id="send" type="submit" disabled>Отправить</button></div>
       <p class="error" id="send-error" role="alert" hidden></p>
+      <p class="error" id="read-error" role="status" hidden></p>
       <p class="compose-hint">Enter — отправить · Shift + Enter — новая строка</p>
     </form>
   </main>
@@ -230,7 +232,7 @@ label { display: grid; gap: 8px; font-size: 14px; font-weight: 700; color: #5365
 <dialog id="group-dialog" aria-labelledby="group-title">
   <h2 id="group-title">Новая группа</h2>
   <form id="group-form">
-    <label>Название (необязательно)<input class="field" name="title" maxlength="100" placeholder="Например, Наша команда"></label>
+    <label>Название<input class="field" name="title" required maxlength="100" placeholder="Например, Наша команда"></label>
     <label>Участники<input class="field" id="group-user" placeholder="@username" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
     <button class="btn secondary" type="button" id="group-add">Добавить участника</button>
     <ul id="group-members" aria-label="Выбранные участники"></ul>
@@ -261,6 +263,10 @@ let historyKey = '';
 let historyLoaded = false;
 let sending = false;
 let sessionVersion = 0;
+let chatsRequest = 0;
+let renderedMessageID = 0;
+const readConfirmed = new Map();
+const readPending = new Map();
 
 function showError(id, message = '') {
   const element = byID(id);
@@ -286,6 +292,9 @@ async function api(path, body) {
 
 function showAuth() {
   sessionVersion++;
+  chatsRequest++;
+  readConfirmed.clear();
+  readPending.clear();
   byID('logout').hidden = true;
   showError('logout-error');
   if (directDialog.open) directDialog.close();
@@ -415,6 +424,13 @@ function renderChats() {
     }
     copy.append(title, preview);
     button.append(avatar, copy);
+    if (chat.unread_count > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'unread-count';
+      badge.textContent = chat.unread_count > 99 ? '99+' : String(chat.unread_count);
+      badge.setAttribute('aria-label', 'Непрочитанных сообщений: ' + chat.unread_count);
+      button.append(badge);
+    }
     button.onclick = () => selectChat(chat.id);
     chatList.append(button);
   }
@@ -429,23 +445,26 @@ function updateComposer() {
 }
 messageInput.addEventListener('input', updateComposer);
 
-async function loadChats() {
+async function loadChats(silent = false) {
   const version = sessionVersion;
+  const request = ++chatsRequest;
   const note = byID('list-note');
-  note.hidden = false;
-  note.textContent = 'Загружаем чаты…';
+  if (!silent) {
+    note.hidden = false;
+    note.textContent = 'Загружаем чаты…';
+  }
   try {
     const loaded = await api('/me/chats') || [];
-    if (version !== sessionVersion) return;
+    if (version !== sessionVersion || request !== chatsRequest) return;
     chats = loaded;
     byID('logout').hidden = false;
     note.hidden = chats.length > 0;
     note.textContent = 'Пока нет чатов.';
     renderChats();
   } catch (error) {
-    if (version !== sessionVersion) return;
+    if (version !== sessionVersion || request !== chatsRequest) return;
     if (error.status === 401) showAuth();
-    else note.textContent = 'Не удалось загрузить чаты. Обнови страницу, чтобы повторить.';
+    else if (!silent) note.textContent = 'Не удалось загрузить чаты. Обнови страницу, чтобы повторить.';
   }
 }
 
@@ -455,6 +474,8 @@ function selectChat(id) {
   historyRequest++;
   historyKey = '';
   historyLoaded = false;
+  renderedMessageID = 0;
+  showError('read-error');
   messageInput.value = drafts.get(id) || '';
   updateComposer();
   showError('send-error');
@@ -488,7 +509,10 @@ async function refreshHistory(id) {
     const messages = await api('/chats/' + id + '/messages') || [];
     if (activeChat !== id || request !== historyRequest) return;
     const key = JSON.stringify([ownID, messages]);
-    if (key === historyKey) return;
+    if (key === historyKey) {
+      scheduleRead();
+      return;
+    }
     const follow = !historyLoaded || history.scrollHeight - history.scrollTop - history.clientHeight < 72;
     historyKey = key;
     historyLoaded = true;
@@ -521,12 +545,51 @@ async function refreshHistory(id) {
       if (fresh) history.append(bubble);
     }
     if (follow) history.scrollTop = history.scrollHeight;
+    renderedMessageID = lastMessage.id;
+    scheduleRead();
   } catch (error) {
     if (activeChat !== id || request !== historyRequest) return;
     if (error.status === 401) showAuth();
     else if (!historyLoaded) showHistoryNote(error.status === 403 ? 'Нет доступа к этому чату.' : 'Не удалось загрузить историю.');
   }
 }
+
+function scheduleRead() {
+  requestAnimationFrame(() => requestAnimationFrame(markVisibleChatRead));
+}
+
+async function markVisibleChatRead() {
+  const id = activeChat;
+  const messageID = renderedMessageID;
+  if (id === null || !messageID || document.hidden || authDialog.open || directDialog.open || groupDialog.open) return;
+  if (history.scrollHeight - history.scrollTop - history.clientHeight > 16) return;
+  if (messageID <= (readConfirmed.get(id) || 0) || readPending.has(id)) return;
+  const version = sessionVersion;
+  readPending.set(id, messageID);
+  try {
+    await api('/chats/' + id + '/read', {last_read_message_id: messageID});
+    if (version !== sessionVersion) return;
+    readConfirmed.set(id, Math.max(readConfirmed.get(id) || 0, messageID));
+    if (activeChat === id) showError('read-error');
+    await loadChats(true);
+  } catch (error) {
+    if (version !== sessionVersion) return;
+    if (error.status === 401) showAuth();
+    else if (activeChat === id) showError('read-error', 'Не удалось сохранить прочтение. Повторим автоматически.');
+  } finally {
+    if (version === sessionVersion) readPending.delete(id);
+  }
+}
+
+history.addEventListener('scroll', scheduleRead, {passive: true});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !authDialog.open) {
+    if (activeChat !== null) refreshHistory(activeChat);
+    if (!byID('logout').hidden) loadChats(true);
+    scheduleRead();
+  }
+});
+for (const dialog of [directDialog, byID('group-dialog')]) dialog.addEventListener('close', scheduleRead);
 
 function openDirectDialog() {
   if (authDialog.open) return;
@@ -599,13 +662,16 @@ groupForm.addEventListener('submit', async event => {
   if (button.disabled || (groupUser.value.trim() && !addGroupMember())) return;
   const title = groupForm.elements.title.value.trim();
   const member_usernames = Array.from(groupMembers);
-  const hasDetails = Boolean(title || member_usernames.length);
+  if (!title) {
+    showError('group-error', 'Укажи название группы.');
+    groupForm.elements.title.focus();
+    return;
+  }
   const controls = Array.from(groupForm.elements);
   controls.forEach(control => { control.disabled = true; });
   showError('group-error');
   try {
-    const chat = await api(hasDetails ? '/chats/group' : '/chats',
-      hasDetails ? {title, member_usernames} : {});
+    const chat = await api('/chats/group', {title, member_usernames});
     if (version !== sessionVersion) return;
     chats.unshift(chat);
     byID('list-note').hidden = true;
@@ -614,9 +680,10 @@ groupForm.addEventListener('submit', async event => {
   } catch (error) {
     if (version !== sessionVersion) return;
     if (error.status === 401) showAuth();
-    else showError('group-error', hasDetails && (error.status === 405 || error.status === 501)
+    else showError('group-error', (error.status === 405 || error.status === 501)
       ? 'Сервер пока не поддерживает создание чата с названием или участниками.'
-      : error.status === 404 ? 'Не удалось найти участника или маршрут создания чата.'
+      : error.status === 404 ? 'Один из участников не найден.'
+      : error.status === 400 ? 'Проверь название группы и список участников.'
       : 'Не удалось создать общий чат. Проверь данные и попробуй ещё раз.');
   } finally {
     controls.forEach(control => { control.disabled = false; });
@@ -696,7 +763,9 @@ messageInput.addEventListener('keydown', event => {
 });
 
 setInterval(() => {
-  if (activeChat !== null && !document.hidden && !sending) refreshHistory(activeChat);
+  if (document.hidden || authDialog.open || byID('logout').hidden) return;
+  if (activeChat !== null && !sending) refreshHistory(activeChat);
+  loadChats(true);
 }, 4000);
 loadChats();
 </script>
